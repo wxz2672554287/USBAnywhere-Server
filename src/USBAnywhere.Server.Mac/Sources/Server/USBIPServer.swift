@@ -12,6 +12,12 @@ import Darwin
 import Glibc
 #endif
 
+// The real user-space transport only exists where IOUSBHost is available;
+// everywhere else `makeTransport` returns nil and the synthetic path is used.
+#if canImport(IOUSBHost)
+import IOKit
+#endif
+
 public final class USBIPServer {
     private let port: UInt16
     private let bindAddress: String
@@ -97,7 +103,6 @@ public final class USBIPServer {
             #endif
             var rcvTimeout = timeval(tv_sec: 30, tv_usec: 0)
             setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
-            
             let clientIP = String(cString: inet_ntoa(clientAddr.sin_addr))
             guard ControlServer.isClientIPAllowed(clientIP) else {
                 emitLog("🛡️ Rejected TCP 3240 connection from \(clientIP) (not in allowlist)")
@@ -213,7 +218,29 @@ public final class USBIPServer {
     }
     
     private func enterURBLoop(fd: Int32, device: USBDeviceInfo) {
-        let handler = URBHandler(device: device)
+        // Real IOUSBHost transport when the device can be captured; nil keeps the
+        // synthetic reply path (unit tests and unsupported hosts).
+        let transport = makeTransport(for: device)
+        defer { transport?.close() }
+
+        let handler = URBHandler(device: device, transport: transport)
+
+        // Transfers run on a bounded concurrent pool so the reader never blocks for a
+        // 1.5-2.0s IOUSBHost timeout: CMD_UNLINK must stay responsive, otherwise the
+        // client's unlink waits behind an in-flight transfer. Replies may therefore be
+        // out of order, which USB/IP permits (they are matched by seqnum).
+        let workers = DispatchQueue(label: "com.usbanywhere.urb.workers", attributes: .concurrent)
+        let inFlight = DispatchSemaphore(value: 8)
+        let group = DispatchGroup()
+        let writeLock = NSLock()
+        let cancelRegistry = CancelRegistry()
+
+        func writePacket(_ data: Data) -> Bool {
+            writeLock.lock()
+            defer { writeLock.unlock() }
+            return writeExact(fd: fd, data: data)
+        }
+
         emitLog("⚡ Active URB streaming session started for [\(device.busId)]")
         
         while isRunning {
@@ -239,8 +266,26 @@ public final class USBIPServer {
                     )
                 }
                 
-                let retPacket = handler.handleSubmit(cmd: fullCmd)
-                if !writeExact(fd: fd, data: retPacket) { break }
+                let submit: () -> Void = {
+                    let retPacket = handler.handleSubmit(cmd: fullCmd)
+                    if cancelRegistry.take(fullCmd.seqnum) {
+                        self.emitLog("⏹️ Dropped RET_SUBMIT for unlinked seq=\(fullCmd.seqnum)")
+                        return
+                    }
+                    _ = writePacket(retPacket)
+                }
+                // Back-pressure: with 8 transfers already outstanding the reader runs this
+                // one inline instead of starving itself of the CMD_UNLINK packets behind it.
+                if inFlight.wait(timeout: .now()) == .success {
+                    group.enter()
+                    workers.async {
+                        submit()
+                        inFlight.signal()
+                        group.leave()
+                    }
+                } else {
+                    submit()
+                }
                 
             } else if cmdType == USBIPConstants.cmdUnlink {
                 guard let seqnum = buf.readUInt32(),
@@ -248,6 +293,7 @@ public final class USBIPServer {
                       let direction = buf.readUInt32(),
                       let ep = buf.readUInt32(),
                       let _ = buf.readUInt32() else { break }
+                cancelRegistry.cancel(seqnum)
                 
                 // Send RET_UNLINK (48 bytes)
                 let retBuf = ByteBuffer()
@@ -259,16 +305,45 @@ public final class USBIPServer {
                 retBuf.writeInt32(-104) // -ECONNRESET (standard Linux/USBIP unlink status)
                 retBuf.writeData(Data(repeating: 0, count: 24)) // padding to 48 bytes
                 
-                if !writeExact(fd: fd, data: retBuf.rawData) { break }
+                if !writePacket(retBuf.rawData) { break }
             } else {
                 emitLog("⚠️ Unknown URB command: \(cmdType)")
                 break
             }
         }
         
+        group.wait()   // drain in-flight transfers before the deferred transport.close()
+        cancelRegistry.clear()
         emitLog("🛑 URB streaming session ended for [\(device.busId)]")
     }
     
+    /// Builds the real IOUSBHost transport for `device`, or nil to keep synthetic replies.
+    /// A capture failure is never fatal: the session falls back to the synthetic path and
+    /// the reason is logged with its IOKit error code.
+    private func makeTransport(for device: USBDeviceInfo) -> USBDeviceTransport? {
+        #if canImport(IOUSBHost)
+        guard let entry = IOKitDeviceManager.shared.ioServices(for: device.busId) else {
+            emitLog("⚠️ [transport] No IORegistry entry for [\(device.busId)]; using synthetic URB replies")
+            return nil
+        }
+        // `ioServices` hands over retained references; the session keeps its own.
+        defer {
+            IOObjectRelease(entry.device)
+            entry.interfaces.forEach { IOObjectRelease($0) }
+        }
+        guard let session = IOUSBHostSession(ioService: entry.device,
+                                             interfaceServices: entry.interfaces,
+                                             label: "[\(device.busId)]") else {
+            emitLog("⚠️ [transport] deviceCapture failed for [\(device.busId)]: \(IOUSBHostSession.lastInitError ?? "unknown error"); using synthetic URB replies")
+            return nil
+        }
+        emitLog("✅ [transport] IOUSBHost deviceCapture attached for [\(device.busId)] (\(entry.interfaces.count) interface(s))")
+        return session
+        #else
+        return nil
+        #endif
+    }
+
     private func readExact(fd: Int32, count: Int) -> Data? {
         var data = Data(count: count)
         var totalRead = 0
@@ -277,6 +352,9 @@ public final class USBIPServer {
             let bytesRead = data.withUnsafeMutableBytes { ptr -> Int in
                 guard let base = ptr.baseAddress else { return -1 }
                 return recv(fd, base.advanced(by: totalRead), count - totalRead, 0)
+            }
+            if bytesRead < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue
             }
             if bytesRead <= 0 {
                 return nil
@@ -301,5 +379,31 @@ public final class USBIPServer {
             totalWritten += bytesWritten
         }
         return true
+    }
+}
+
+/// Tracks CMD_SUBMIT seqnums that were unlinked while their transfer was still in flight,
+/// so the late reply is dropped instead of being sent after RET_UNLINK.
+private final class CancelRegistry {
+    private let lock = NSLock()
+    private var seqnums: Set<UInt32> = []
+
+    func cancel(_ seqnum: UInt32) {
+        lock.lock()
+        seqnums.insert(seqnum)
+        lock.unlock()
+    }
+
+    func take(_ seqnum: UInt32) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return seqnums.remove(seqnum) != nil
+    }
+
+
+    func clear() {
+        lock.lock()
+        seqnums.removeAll()
+        lock.unlock()
     }
 }
