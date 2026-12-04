@@ -103,6 +103,26 @@ public final class USBIPServer {
             #endif
             var rcvTimeout = timeval(tv_sec: 30, tv_usec: 0)
             setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
+            // A USB/IP client that stops reading must not park a worker in send() forever.
+            var sndTimeout = timeval(tv_sec: 10, tv_usec: 0)
+            setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
+            // B1: an idle-but-alive USB/IP client only sends TCP keepalive probes (1 byte with a
+            // repeated seq that the kernel consumes, never recv()), so silence at the socket is
+            // NOT evidence of a dead peer and an app-level idle timer would kill healthy
+            // sessions. Let the kernel prove liveness: if the peer really is gone, the socket
+            // errors out after keepIdle + keepCnt*keepIntvl (~60s) and the deferred
+            // transport.close() releases the captured device instead of holding it until reboot.
+            var keepAlive: Int32 = 1
+            setsockopt(clientFd, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, socklen_t(MemoryLayout<Int32>.size))
+            #if canImport(Darwin)
+            var keepIdle: Int32 = 30
+            var keepInterval: Int32 = 10
+            var keepCount: Int32 = 3
+            setsockopt(clientFd, IPPROTO_TCP, TCP_KEEPALIVE, &keepIdle, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(clientFd, IPPROTO_TCP, TCP_KEEPINTVL, &keepInterval, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(clientFd, IPPROTO_TCP, TCP_KEEPCNT, &keepCount, socklen_t(MemoryLayout<Int32>.size))
+            #endif
+            
             let clientIP = String(cString: inet_ntoa(clientAddr.sin_addr))
             guard ControlServer.isClientIPAllowed(clientIP) else {
                 emitLog("🛡️ Rejected TCP 3240 connection from \(clientIP) (not in allowlist)")
@@ -241,6 +261,19 @@ public final class USBIPServer {
             return writeExact(fd: fd, data: data)
         }
 
+        /// Writes a reply unless CMD_UNLINK for `seqnum` already arrived. The cancel check and
+        /// the write share one critical section, so an unlink can never slip in between
+        /// "not cancelled" and the bytes reaching the socket.
+        func reply(_ data: Data, seqnum: UInt32) -> Bool {
+            writeLock.lock()
+            defer { writeLock.unlock() }
+            if cancelRegistry.complete(seqnum) {
+                emitLog("⏹️ Dropped RET_SUBMIT for unlinked seq=\(seqnum)")
+                return true
+            }
+            return writeExact(fd: fd, data: data)
+        }
+
         emitLog("⚡ Active URB streaming session started for [\(device.busId)]")
         
         while isRunning {
@@ -266,13 +299,12 @@ public final class USBIPServer {
                     )
                 }
                 
+                // Registered here (reader thread, before dispatch) so a CMD_UNLINK that
+                // arrives while the transfer is queued is still matched.
+                cancelRegistry.register(fullCmd.seqnum)
                 let submit: () -> Void = {
                     let retPacket = handler.handleSubmit(cmd: fullCmd)
-                    if cancelRegistry.take(fullCmd.seqnum) {
-                        self.emitLog("⏹️ Dropped RET_SUBMIT for unlinked seq=\(fullCmd.seqnum)")
-                        return
-                    }
-                    _ = writePacket(retPacket)
+                    _ = reply(retPacket, seqnum: fullCmd.seqnum)
                 }
                 // Back-pressure: with 8 transfers already outstanding the reader runs this
                 // one inline instead of starving itself of the CMD_UNLINK packets behind it.
@@ -312,7 +344,13 @@ public final class USBIPServer {
             }
         }
         
-        group.wait()   // drain in-flight transfers before the deferred transport.close()
+        // Drain in-flight transfers, but never forever: a worker stuck in a blocking send can
+        // only be released by closing the socket underneath it.
+        if group.wait(timeout: .now() + 15) == .timedOut {
+            emitLog("⚠️ In-flight URB drain timed out; shutting the socket down to release workers")
+            shutdown(fd, SHUT_RDWR)
+            _ = group.wait(timeout: .now() + 5)
+        }
         cancelRegistry.clear()
         emitLog("🛑 URB streaming session ended for [\(device.busId)]")
     }
@@ -386,24 +424,38 @@ public final class USBIPServer {
 /// so the late reply is dropped instead of being sent after RET_UNLINK.
 private final class CancelRegistry {
     private let lock = NSLock()
-    private var seqnums: Set<UInt32> = []
+    private var inFlight: Set<UInt32> = []
+    private var cancelled: Set<UInt32> = []
 
-    func cancel(_ seqnum: UInt32) {
+    /// Called before a CMD_SUBMIT is dispatched.
+    func register(_ seqnum: UInt32) {
         lock.lock()
-        seqnums.insert(seqnum)
+        inFlight.insert(seqnum)
         lock.unlock()
     }
 
-    func take(_ seqnum: UInt32) -> Bool {
+    /// Called when CMD_UNLINK arrives; only a transfer that is still in flight is marked.
+    func cancel(_ seqnum: UInt32) {
+        lock.lock()
+        if inFlight.contains(seqnum) {
+            cancelled.insert(seqnum)
+        }
+        lock.unlock()
+    }
+
+    /// Called once the transfer finished: returns true when its reply must be dropped.
+    func complete(_ seqnum: UInt32) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return seqnums.remove(seqnum) != nil
+        inFlight.remove(seqnum)
+        return cancelled.remove(seqnum) != nil
     }
 
 
     func clear() {
         lock.lock()
-        seqnums.removeAll()
+        inFlight.removeAll()
+        cancelled.removeAll()
         lock.unlock()
     }
 }
